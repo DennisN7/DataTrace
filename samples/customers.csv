@@ -1,0 +1,7 @@
+customer_id,full_name,email,phone,county,age,registration_date
+C001,John Mwangi,john@mail.com,0712345678,Nairobi,34,2024-01-10
+C002,Mary Wanjiku,,0723456789,NAIROBI,29,2023-06-15
+C003,Peter Otieno,peter.mail.com,12345,Kisumu,17,2024-02-30
+C003,Aisha Hassan,aisha@mail.com,+254733111222,Mombasa,41,2027-05-01
+C005,Brian  Kiptoo,brian@mail.com,0701222333,nairobi,210,12/03/2024
+C001,John Mwangi,john@mail.com,0712345678,Nairobi,34,2024-01-10
