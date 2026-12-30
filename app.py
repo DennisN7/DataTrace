@@ -8,7 +8,8 @@ from engine.classifier import TYPES, classify, confidence
 from engine.memory import column_key, dump_rules, load_corrections, parse_rules, save_corrections
 from engine.profiler import date_evidence, load, profile
 from engine.scoring import score
-from engine.validator import COUNTIES, OPERATORS, rule_text, validate
+from engine.validator import COUNTIES, OPERATORS, RELATIONS, WHEN_OPERATORS, rule_columns, rule_text, validate
+from reports.pdf import pdf_report
 from reports.generator import clean, csv_bytes, excel_bytes, report
 
 st.set_page_config(page_title="DATATRACE", page_icon="🔎", layout="wide")
@@ -108,11 +109,39 @@ with setup_tab:
             st.warning(f"{c} mixes day-first and month-first dates. Values that do not fit the setting are marked invalid.")
 
     st.subheader("Rule builder")
+    with st.expander("How rules work"):
+        st.markdown(r"""
+A rule tests **one column** on every row and lists the rows that fail. It never changes your data.
+
+1. Choose a column and a condition, then enter any value needed.
+2. Optionally tick **Only when** to limit the rule to certain rows.
+3. Check the preview and click **Add rule**.
+
+| Condition | A row passes when |
+|---|---|
+| Not empty | It has a value |
+| Equals / In list | It matches your value, or one of your comma-separated values |
+| Between | The number is within both limits, limits included |
+| Greater than / At most | The number is above the limit / is the limit or lower |
+| Unique | No other row has the same value |
+| Matches pattern | The whole value fits, e.g. `INV\d{3}` fits INV001 |
+| Date on or before | The date is no later than your date or today |
+| Compare with column | It is after, before, equal to or different from another column |
+
+**Examples:** delivery_date must be on or after order_date. approval_ref not empty, only when amount greater than 100000.
+
+Blank cells fail only **Not empty**. Unreadable dates or numbers fail. Comparisons skip rows where either side is blank.
+Capitals are ignored except in patterns. Unique counts toward Uniqueness; other rules count toward Validity.
+""")
     c1, c2 = st.columns(2)
     column = c1.selectbox("Column", df.columns)
     op = c2.selectbox("Condition", OPERATORS)
     a = b = ""
-    if op == "Between":
+    if op == "Compare with column":
+        c3, c4 = st.columns(2)
+        a = c3.selectbox("Must be", list(RELATIONS), format_func=RELATIONS.get)
+        b = c4.selectbox("Other column", [c for c in df.columns if c != column])
+    elif op == "Between":
         c3, c4 = st.columns(2)
         a, b = c3.text_input("Minimum"), c4.text_input("Maximum")
     elif op == "In list" and st.checkbox("Use Kenya's 47 counties"):
@@ -124,7 +153,14 @@ with setup_tab:
         a = st.text_input(hint.get(op, "Value"))
     rule = {"column": column, "op": op, "a": a, "b": b}
     needs_value = op not in ("Not empty", "Unique")
-    ready = not needs_value or (a.strip() and (op != "Between" or b.strip()))
+    ready = not needs_value or bool(a.strip() and (op not in ("Between", "Compare with column") or (b and b.strip())))
+    if st.checkbox("Only when another column meets a condition"):
+        w1, w2, w3 = st.columns(3)
+        when_column = w1.selectbox("When column", df.columns)
+        when_op = w2.selectbox("Condition is", WHEN_OPERATORS)
+        when_value = "" if when_op == "Not empty" else w3.text_input("Condition value")
+        rule.update(when_column=when_column, when_op=when_op, when_value=when_value)
+        ready = ready and (when_op == "Not empty" or bool(when_value.strip()))
     st.write("Rule preview:", rule_text(rule))
     if st.button("Add rule", type="primary", disabled=not ready):
         rules.append(rule)
@@ -149,7 +185,7 @@ with setup_tab:
             st.session_state.orders.update(loaded_orders)
             st.session_state.version += 1
             st.rerun()
-    missing = sorted({r["column"] for r in rules} - set(df.columns))
+    missing = sorted({c for r in rules for c in rule_columns(r)} - set(df.columns))
     if missing:
         st.warning("Rules skipped because these columns are not in this file: " + ", ".join(missing))
 
@@ -196,6 +232,18 @@ with export_tab:
     st.write(f"Cleaning standardises spacing, case, phone numbers and dates. Invalid values are kept for you "
              f"to review. Records: {len(df):,} → {len(cleaned):,}. Ambiguous dates follow each column's date setting.")
     stem = Path(name).stem
+    st.subheader("PDF report")
+    organisation = st.text_input("Organisation name")
+    prepared_by = st.text_input("Prepared by")
+    logo = st.file_uploader("Logo (optional)", type=["png", "jpg", "jpeg"])
+    try:
+        pdf = pdf_report(name, df, scores, overall, issues, checks, [rule_text(r) for r in rules],
+                         organisation, prepared_by, logo.getvalue() if logo else None)
+        st.download_button("Download quality report (PDF)", pdf, f"{Path(name).stem}_quality_report.pdf",
+                           "application/pdf", type="primary")
+    except Exception as e:
+        st.error(f"Could not build the PDF: {e}. Try without the logo.")
+    st.subheader("Data files")
     st.download_button("Download quality report (Excel)", report(name, df, types, overall, scores, issues, checks,
                        [rule_text(r) for r in rules]), f"{stem}_quality_report.xlsx", type="primary")
     st.download_button("Download cleaned data (CSV)", csv_bytes(cleaned), f"{stem}_cleaned.csv", "text/csv")
