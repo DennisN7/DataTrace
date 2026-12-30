@@ -3,7 +3,7 @@ import re
 import numpy as np
 import pandas as pd
 from .classifier import EMAIL_RE, PHONE_RE, phone_key
-from .profiler import date_evidence, to_date, to_number
+from .profiler import date_evidence, date_ratio, to_date, to_number
 
 COUNTIES = """Mombasa,Kwale,Kilifi,Tana River,Lamu,Taita-Taveta,Garissa,Wajir,Mandera,Marsabit,Isiolo,Meru,
 Tharaka-Nithi,Embu,Kitui,Machakos,Makueni,Nyandarua,Nyeri,Kirinyaga,Murang'a,Kiambu,Turkana,West Pokot,
@@ -11,7 +11,10 @@ Samburu,Trans Nzoia,Uasin Gishu,Elgeyo-Marakwet,Nandi,Baringo,Laikipia,Nakuru,Na
 Kakamega,Vihiga,Bungoma,Busia,Siaya,Kisumu,Homa Bay,Migori,Kisii,Nyamira,Nairobi""".replace("\n", "").split(",")
 
 OPERATORS = ["Not empty", "Equals", "Between", "Greater than", "At most", "Unique", "In list",
-             "Matches pattern", "Date on or before"]
+             "Matches pattern", "Date on or before", "Compare with column"]
+WHEN_OPERATORS = ["Equals", "Greater than", "At most", "In list", "Not empty"]
+RELATIONS = {">": "after / greater than", ">=": "on or after / at least", "=": "the same as",
+             "<=": "on or before / at most", "<": "before / less than", "!=": "different from"}
 
 ADVICE = {
     "Missing value": "Fill from the source system, or make the field mandatory at data entry.",
@@ -31,11 +34,44 @@ ADVICE = {
 
 
 def rule_text(r):
-    op, a, b = r["op"], r.get("a", ""), r.get("b", "")
-    tail = {"Between": f"{a} and {b}", "Not empty": "", "Unique": ""}.get(op, a)
-    if op == "In list" and len(str(a)) > 60:
-        tail = str(a)[:60] + "…"
-    return f"{r['column']}: {op.lower()} {tail}".strip()
+    op, a, b = r["op"], str(r.get("a", "")), r.get("b", "")
+    short = a if len(a) <= 60 else a[:60] + "…"
+    if op == "Compare with column":
+        body = f"must be {RELATIONS.get(a, a)} {b}"
+    else:
+        body = f"{op.lower()} " + {"Between": f"{a} and {b}", "Not empty": "", "Unique": ""}.get(op, short)
+    text = f"{r['column']}: {body}".strip()
+    if r.get("when_column"):
+        value = "" if r["when_op"] == "Not empty" else " " + str(r.get("when_value", ""))[:60]
+        text += f" (only when {r['when_column']} {r['when_op'].lower()}{value})"
+    return text
+
+
+def rule_columns(r):
+    other = r.get("b") if r["op"] == "Compare with column" else None
+    return [c for c in (r["column"], other, r.get("when_column")) if c]
+
+
+def compare_failures(df, r, types, orders):
+    col, other, rel = r["column"], r["b"], r["a"]
+    x, y = df[col], df[other]
+    both = x.notna() & y.notna()
+    kinds = {types.get(col), types.get(other)}
+    px, py = x[both], y[both]
+    if kinds == {"Date"} or (not kinds & {"Numeric", "Currency"} and len(px)
+                             and date_ratio(px) > 0.5 and date_ratio(py) > 0.5):
+        left, right = to_date(px, orders.get(col, True)), to_date(py, orders.get(other, True))
+    elif kinds <= {"Numeric", "Currency"} or (len(px) and to_number(px).notna().mean() > 0.5
+                                              and to_number(py).notna().mean() > 0.5):
+        left, right = to_number(px), to_number(py)
+    elif rel in ("=", "!="):
+        left, right = px.astype(str).str.strip().str.lower(), py.astype(str).str.strip().str.lower()
+    else:
+        raise ValueError("both columns must be dates, or both numbers")
+    ok = {">": left > right, ">=": left >= right, "=": left == right,
+          "<=": left <= right, "<": left < right, "!=": left != right}[rel]
+    bad = ~(ok & left.notna() & right.notna())
+    return bad.reindex(df.index, fill_value=False)
 
 
 def rule_failures(s, r, dayfirst=True):
@@ -141,16 +177,28 @@ def validate(df, types, rules=(), orders=None):
 
     for r in rules:
         col = r["column"]
-        if col not in df:
+        if any(c not in df for c in rule_columns(r)):
             continue
         try:
-            mask = rule_failures(df[col], r, orders.get(col, True))
-        except (ValueError, re.error) as e:
+            applies = pd.Series(True, index=df.index)
+            if r.get("when_column"):
+                w = r["when_column"]
+                when = {"op": r["when_op"], "a": r.get("when_value", "")}
+                applies = df[w].notna() & ~rule_failures(df[w], when, orders.get(w, True))
+            part = df[applies]
+            if part.empty:
+                continue
+            if r["op"] == "Compare with column":
+                mask = compare_failures(part, r, types, orders)
+                evaluated = (part[col].notna() & part[r["b"]].notna()).sum()
+            else:
+                mask = rule_failures(part[col], r, orders.get(col, True))
+                evaluated = len(part) if r["op"] == "Not empty" else part[col].notna().sum()
+        except (ValueError, KeyError, re.error) as e:
             errors.append(f"Skipped '{rule_text(r)}': {e}")
             continue
-        evaluated = n if r["op"] == "Not empty" else df[col].notna().sum()
-        add(mask, col, "Rule: " + rule_text(r), "Uniqueness" if r["op"] == "Unique" else "Validity",
-            "Breaks a custom business rule.", evaluated)
+        add(mask.reindex(df.index, fill_value=False), col, "Rule: " + rule_text(r),
+            "Uniqueness" if r["op"] == "Unique" else "Validity", "Breaks a custom business rule.", evaluated)
 
     cols = ["Row", "Column", "Issue", "Dimension", "Value", "Explanation", "Recommendation"]
     table = pd.DataFrame(issues, columns=cols)

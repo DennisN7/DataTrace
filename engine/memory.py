@@ -32,10 +32,16 @@ def parse_rules(raw, operators):
     """Return (rules, date orders); raise ValueError for anything that is not a rule file."""
     try:
         data = json.loads(raw.decode("utf-8-sig"))
-        rules = [{k: str(r.get(k, "")) for k in ("column", "op", "a", "b")} for r in data["rules"]]
+        rules = [{k: str(r.get(k, "")) for k in ("column", "op", "a", "b", "when_column", "when_op", "when_value")
+                  if k in ("column", "op", "a", "b") or r.get("when_column")} for r in data["rules"]]
         orders = {str(c): v != "month" for c, v in data.get("date_order", {}).items()}
     except (KeyError, TypeError, AttributeError, UnicodeDecodeError) as e:
         raise ValueError("not a DATATRACE rules file") from e
     if any(r["op"] not in operators or not r["column"] for r in rules):
         raise ValueError("a rule has an unknown condition or no column")
+    for r in rules:
+        if r.get("when_column") and r["when_op"] not in ("Equals", "Greater than", "At most", "In list", "Not empty"):
+            raise ValueError("a rule has an unknown 'only when' condition")
+        if r["op"] == "Compare with column" and r["a"] not in (">", ">=", "=", "<=", "<", "!="):
+            raise ValueError("a rule has an unknown comparison")
     return rules, orders
